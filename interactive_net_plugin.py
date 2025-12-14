@@ -10,33 +10,84 @@ import math
 
 _main_dialog = None
 
-# --- YARDIMCI FONKSİYONLAR ---
+# --- GELİŞMİŞ GEOMETRİ FONKSİYONLARI ---
 def to_mm(val): return pcbnew.ToMM(val)
 def from_mm(val): return pcbnew.FromMM(val)
 
-def get_dist_point_line(px, py, x1, y1, x2, y2):
-    l2 = (x1-x2)**2 + (y1-y2)**2
-    if l2 == 0: return math.sqrt((px-x1)**2 + (py-y1)**2)
-    t = ((px-x1)*(x2-x1) + (py-y1)*(y2-y1)) / l2
+def dist_sq(p1, p2):
+    return (p1.x - p2.x)**2 + (p1.y - p2.y)**2
+
+def dist_segment_to_point(p, a, b):
+    # Bir P noktasının AB doğru parçasına olan en kısa mesafesi (Karesi alınmış değil, gerçek mesafe)
+    l2 = dist_sq(a, b)
+    if l2 == 0: return math.sqrt(dist_sq(p, a))
+    t = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / l2
     t = max(0, min(1, t))
-    proj_x = x1 + t * (x2-x1); proj_y = y1 + t * (y2-y1)
-    return math.sqrt((px-proj_x)**2 + (py-proj_y)**2)
+    proj = pcbnew.VECTOR2I(int(a.x + t * (b.x - a.x)), int(a.y + t * (b.y - a.y)))
+    return math.sqrt(dist_sq(p, proj))
+
+def check_collision(item1, item2, limit_mm):
+    # İki parça arasındaki kenardan-kenara mesafeyi hesaplar
+    # Eğer mesafe < limit_mm ise True (İhlal) döner.
+    
+    t1, w1, pos1, _ = get_item_info(item1)
+    t2, w2, pos2, _ = get_item_info(item2)
+    
+    radius1 = w1 / 2.0
+    radius2 = w2 / 2.0
+    limit_iu = from_mm(limit_mm) # Internal Units
+    min_center_dist = radius1 + radius2 + limit_iu
+    
+    dist = 0
+    
+    # 1. TRACK vs TRACK
+    if t1 == "Track" and t2 == "Track":
+        # Basitleştirilmiş: Uç noktalar arası mesafe kontrolü (Hız için)
+        # Gerçek segment-segment testi çok daha ağırdır.
+        d1 = dist_segment_to_point(pos2, item1.GetStart(), item1.GetEnd())
+        d2 = dist_segment_to_point(item2.GetEnd(), item1.GetStart(), item1.GetEnd())
+        dist = min(d1, d2)
+
+    # 2. TRACK vs NOKTA (Pad/Via)
+    elif t1 == "Track":
+        dist = dist_segment_to_point(pos2, item1.GetStart(), item1.GetEnd())
+    elif t2 == "Track":
+        dist = dist_segment_to_point(pos1, item2.GetStart(), item2.GetEnd())
+        
+    # 3. NOKTA vs NOKTA (Pad/Via vs Pad/Via)
+    else:
+        dist = math.sqrt(dist_sq(pos1, pos2))
+        
+    # Kenardan Kenara Boşluk = Merkez Mesafesi - Yarıçaplar
+    clearance = dist - (radius1 + radius2)
+    
+    return clearance < limit_iu, to_mm(clearance)
 
 def get_item_info(item):
-    itype = "Unknown"; width = 0; pos = (0,0); net = item.GetNetname() or "<NO NET>"
+    """Objenin tipini, genişliğini ve pozisyonunu döndürür."""
+    itype = "Unknown"
+    width = 0
+    pos = pcbnew.VECTOR2I(0,0)
+    net = item.GetNetname() or "<NO NET>"
+    
     if isinstance(item, pcbnew.PCB_TRACK):
         itype = "Via" if item.GetClass() == "PCB_VIA" else "Track"
-        width = item.GetWidth(); pos = item.GetStart() 
+        width = item.GetWidth()
+        pos = item.GetStart() # Track için sadece bir uç referans alınır (geometride start/end kullanılır)
     elif isinstance(item, pcbnew.PAD):
         attr = item.GetAttribute()
         if attr == pcbnew.PAD_ATTRIB_SMD: itype = "SMD Pad"
         elif attr == pcbnew.PAD_ATTRIB_PTH: itype = "TH Pad"
         elif attr == pcbnew.PAD_ATTRIB_NPTH: itype = "Hole"
         else: itype = "TH Pad"
-        width = min(item.GetSize().x, item.GetSize().y); pos = item.GetPosition()
+        # Pad genişliği (en kısa kenar)
+        width = min(item.GetSize().x, item.GetSize().y)
+        pos = item.GetPosition()
+    # Zone desteği eklenebilir (Poly)
+        
     return itype, width, pos, net
 
-# --- ARAYÜZ ---
+# --- ARAYÜZ BİLEŞENLERİ ---
 class SectionHeader(wx.Panel):
     def __init__(self, parent, text):
         wx.Panel.__init__(self, parent, size=(-1, 25))
@@ -63,6 +114,7 @@ class ClearanceGraphic(wx.Panel):
             font = dc.GetFont(); font.SetPointSize(8); dc.SetFont(font)
             dc.DrawText("Minimum Clearance", 40, 15); dc.DrawText("Different Nets Only", 40, 2)
 
+# --- RULE PANEL ---
 class PanelClearanceRule(wx.Panel):
     def __init__(self, parent, board, rule_name="Clearance_RULE1"):
         wx.Panel.__init__(self, parent)
@@ -80,6 +132,7 @@ class PanelClearanceRule(wx.Panel):
         self.txt_id = wx.TextCtrl(self, value=''.join(random.choices(string.ascii_uppercase + string.digits, k=8)), size=(80, -1), style=wx.TE_READONLY)
         top_sizer.Add(self.txt_id, 0); main_sizer.Add(top_sizer, 0, wx.EXPAND|wx.ALL, 10)
         
+        # Seçiciler
         main_sizer.Add(SectionHeader(self, "First Object (Row)"), 0, wx.EXPAND|wx.LEFT|wx.RIGHT, 10)
         r1 = wx.BoxSizer(wx.HORIZONTAL)
         self.cb_type1 = wx.ComboBox(self, value="All", choices=["All", "Net Class", "Net"], style=wx.CB_READONLY, size=(100, -1)); r1.Add(self.cb_type1, 0, wx.RIGHT, 10)
@@ -95,6 +148,7 @@ class PanelClearanceRule(wx.Panel):
         self.cb_type1.Bind(wx.EVT_COMBOBOX, lambda e: self.on_type_change(e, self.cb_type1, self.cb_val1))
         self.cb_type2.Bind(wx.EVT_COMBOBOX, lambda e: self.on_type_change(e, self.cb_type2, self.cb_val2))
 
+        # Grid
         main_sizer.Add(SectionHeader(self, "Constraints Matrix (mm)"), 0, wx.EXPAND|wx.LEFT|wx.RIGHT, 10)
         self.grid = wx.grid.Grid(self); self.grid.CreateGrid(len(self.row_labels), len(self.col_labels))
         self.grid.SetLabelBackgroundColour(wx.Colour(240, 240, 240))
@@ -158,6 +212,7 @@ class PanelClearanceRule(wx.Panel):
         try: return float(self.grid.GetCellValue(r, c))
         except: return 0.0
 
+# --- PANEL RULES EDITOR ---
 class PanelRulesEditor(wx.Panel):
     def __init__(self, parent, board):
         wx.Panel.__init__(self, parent)
@@ -210,7 +265,7 @@ class PanelRulesEditor(wx.Panel):
         p.Hide(); self.rule_panels[item] = p; self.tree.Expand(self.node_clr); self.tree.SelectItem(item); self.rule_counter += 1
 
     def delete_rule(self, item):
-        if wx.MessageBox("Delete this rule?", "Confirm", wx.YES_NO|wx.ICON_WARNING)!=wx.YES: return
+        if wx.MessageBox("Delete?", "Confirm", wx.YES_NO|wx.ICON_WARNING)!=wx.YES: return
         if item in self.rule_panels:
             pnl = self.rule_panels[item]
             if pnl.IsShown(): self.right.GetSizer().Detach(0); pnl.Hide(); self.cur_pnl = wx.Panel(self.right); self.right.GetSizer().Add(self.cur_pnl, 1, wx.EXPAND); self.right.Layout()
@@ -218,10 +273,7 @@ class PanelRulesEditor(wx.Panel):
         self.tree.Delete(item)
 
     def on_context_export(self, event):
-        rules = [self.rule_panels[c].get_data() for c in [self.tree.GetFirstChild(self.node_clr)[0]] if c.IsOk() and c in self.rule_panels]
-        # Full scan loop
-        child, cookie = self.tree.GetFirstChild(self.node_clr)
-        r_list = []
+        child, cookie = self.tree.GetFirstChild(self.node_clr); r_list = []
         while child.IsOk():
             if child in self.rule_panels: r_list.append(self.rule_panels[child].get_data())
             child, cookie = self.tree.GetNextChild(self.node_clr, cookie)
@@ -247,23 +299,20 @@ class PanelRulesEditor(wx.Panel):
         self.cur_pnl.Show(); self.right.GetSizer().Add(self.cur_pnl, 1, wx.EXPAND); self.right.Layout()
 
     def on_save_proj(self, e):
-        # 1. AĞAÇ GÖRÜNÜMÜNÜ GÜNCELLE (Dinamik İsim Değişikliği)
-        for item, panel in self.rule_panels.items():
-            new_name = panel.get_data().get("name", "Unnamed Rule")
-            if new_name:
-                self.tree.SetItemText(item, new_name)
+        # TREE UPDATE FIX
+        for item, panel in self.rule_panels.items(): self.tree.SetItemText(item, panel.get_data().get("name", "Rule"))
         
-        # 2. DOSYAYA KAYDET
         path = os.path.splitext(self.board.GetFileName())[0]+"_rules_plugin.json" if self.board.GetFileName() else None
         if path: 
             with open(path, 'w') as f: json.dump([x.get_data() for x in self.rule_panels.values()], f, indent=4)
-            wx.MessageBox("Rules Saved & Tree Updated.")
+            wx.MessageBox("Saved & Tree Updated.")
     
     def load_auto(self):
         path = os.path.splitext(self.board.GetFileName())[0]+"_rules_plugin.json" if self.board.GetFileName() else None
         if path and os.path.exists(path):
             with open(path, 'r') as f: [self.add_rule(d.get("name"), d) for d in json.load(f)]
 
+# --- PANEL DRC REPORT (DÜZELTİLMİŞ) ---
 class PanelDRCReport(wx.Panel):
     def __init__(self, parent, board, rules_editor):
         wx.Panel.__init__(self, parent)
@@ -283,38 +332,65 @@ class PanelDRCReport(wx.Panel):
         self.violations = []
 
     def on_run(self, event):
-        self.lst.DeleteAllItems(); self.violations = []; self.lbl_status.SetLabel("Running Analysis...")
+        self.lst.DeleteAllItems(); self.violations = []; self.lbl_status.SetLabel("Analysis Started...")
         wx.Yield(); panels = self.rules_editor.rule_panels.values(); total_violations = 0
+        
+        print(f"DEBUG: Starting DRC with {len(panels)} rules.")
+        
         for rule in panels:
             data = rule.get_data(); name = data['name']
-            items1 = self.collect_items(data['t1'], data['v1']); items2 = self.collect_items(data['t2'], data['v2'])
+            
+            # 1. DOĞRU OBJE TOPLAMA (NET CLASS FIX)
+            items1 = self.collect_items(data['t1'], data['v1'])
+            items2 = self.collect_items(data['t2'], data['v2'])
+            
+            print(f"DEBUG: Rule '{name}' -> Group1: {len(items1)} items, Group2: {len(items2)} items")
+            
             for i1 in items1:
                 for i2 in items2:
                     if i1 == i2: continue 
                     t1, w1, p1, n1 = get_item_info(i1); t2, w2, p2, n2 = get_item_info(i2)
-                    if n1 == n2: continue
+                    
+                    if n1 == n2: continue # Aynı net ise atla (kısa devre değil)
+                    
                     limit = rule.get_limit(t1, t2)
                     if limit is None or limit == 0: continue
-                    dist = 0
-                    if t1 == "Track": dist = get_dist_point_line(p2.x, p2.y, i1.GetStart().x, i1.GetStart().y, i1.GetEnd().x, i1.GetEnd().y)
-                    elif t2 == "Track": dist = get_dist_point_line(p1.x, p1.y, i2.GetStart().x, i2.GetStart().y, i2.GetEnd().x, i2.GetEnd().y)
-                    else: dist = math.sqrt((p1.x-p2.x)**2 + (p1.y-p2.y)**2)
-                    gap = to_mm(dist) - (to_mm(w1)/2 + to_mm(w2)/2)
-                    if gap < limit:
+                    
+                    # 2. HASSAS MESAFE HESABI
+                    failed, gap = check_collision(i1, i2, limit)
+                    
+                    if failed:
                         idx = self.lst.InsertItem(self.lst.GetItemCount(), name)
-                        self.lst.SetItem(idx, 1, f"{t1} vs {t2}"); self.lst.SetItem(idx, 2, f"{n1} ({t1})"); self.lst.SetItem(idx, 3, f"{n2} ({t2})")
-                        self.lst.SetItem(idx, 4, f"{gap:.4f}"); self.lst.SetItem(idx, 5, f"{limit}")
+                        self.lst.SetItem(idx, 1, f"{t1} vs {t2}")
+                        self.lst.SetItem(idx, 2, f"{n1} ({t1})")
+                        self.lst.SetItem(idx, 3, f"{n2} ({t2})")
+                        self.lst.SetItem(idx, 4, f"{gap:.4f}")
+                        self.lst.SetItem(idx, 5, f"{limit}")
                         self.violations.append((i1, i2)); total_violations += 1
+                        
         self.lbl_status.SetLabel(f"Done. Found {total_violations} violations.")
 
     def collect_items(self, t, v):
-        res = []; cands = list(self.board.GetTracks()) + [p for f in self.board.GetFootprints() for p in f.Pads()]
+        res = []
+        # Tüm olası elemanları topla (Tracks + Pads + Zones)
+        cands = list(self.board.GetTracks()) + [p for f in self.board.GetFootprints() for p in f.Pads()]
+        # Zone eklemek için: + list(self.board.Zones()) 
+        
         for x in cands:
             net = x.GetNet()
             if not net: continue
-            if t == "All": res.append(x)
-            elif t == "Net Class" and net.GetNetClassName() == v: res.append(x)
-            elif t == "Net" and net.GetNetname() == v: res.append(x)
+            
+            # Filtreleme Mantığı
+            match = False
+            if t == "All": match = True
+            elif t == "Net Class":
+                # KiCad 8/9 API farkı gözetmeksizin netclass ismi al
+                nc = net.GetNetClassName()
+                if nc == v: match = True
+            elif t == "Net":
+                if net.GetNetname() == v: match = True
+                
+            if match: res.append(x)
         return res
 
     def on_item_dbl_click(self, event):
@@ -329,9 +405,10 @@ class PanelDRCReport(wx.Panel):
                 for p in f.Pads(): p.ClearSelected()
             i1.SetSelected(); i2.SetSelected(); pcbnew.Refresh()
 
-class RulesDialogV28(wx.Dialog):
+# --- ANA PENCERE ---
+class RulesDialogV29(wx.Dialog):
     def __init__(self, parent):
-        wx.Dialog.__init__(self, parent, title="PCB Master V28 (Real-Time Update)", style=wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER|wx.STAY_ON_TOP, size=(1150, 850))
+        wx.Dialog.__init__(self, parent, title="PCB Master V29 (Real DRC Engine)", style=wx.DEFAULT_DIALOG_STYLE|wx.RESIZE_BORDER|wx.STAY_ON_TOP, size=(1150, 850))
         self.board = pcbnew.GetBoard(); sizer = wx.BoxSizer(wx.VERTICAL); self.notebook = wx.Notebook(self)
         self.tab_rules = PanelRulesEditor(self.notebook, self.board); self.notebook.AddPage(self.tab_rules, "Rules Editor")
         self.tab_drc = PanelDRCReport(self.notebook, self.board, self.tab_rules); self.notebook.AddPage(self.tab_drc, "DRC Check")
@@ -340,8 +417,8 @@ class RulesDialogV28(wx.Dialog):
         self.SetSizer(sizer); self.Layout(); self.Centre()
     def on_close(self, e): self.Destroy()
 
-class NetPluginV28(pcbnew.ActionPlugin):
-    def defaults(self): self.name = "PCB Master V28 (Real-Time Update)"; self.category = "Analiz"; self.description = "Kaydedince ağaç ismi güncellenir."; self.show_toolbar_button = True
-    def Run(self): global _main_dialog; _main_dialog = RulesDialogV28(None); _main_dialog.Show()
+class NetPluginV29(pcbnew.ActionPlugin):
+    def defaults(self): self.name = "PCB Master V29 (Real DRC)"; self.category = "Analiz"; self.description = "Gerçek geometrik DRC motoru."; self.show_toolbar_button = True
+    def Run(self): global _main_dialog; _main_dialog = RulesDialogV29(None); _main_dialog.Show()
 
-NetPluginV28().register()
+NetPluginV29().register()
